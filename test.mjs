@@ -1,8 +1,8 @@
 // End-to-end test against a running server: node test.mjs [base-url]
 import assert from 'node:assert/strict';
 const B = process.argv[2] || 'http://127.0.0.1:8199';
-const call = async (method, path, { token, body, form, accept } = {}) => {
-  const headers = { ...(token && { Authorization: `Bearer ${token}` }), ...(accept && { Accept: accept }) };
+const call = async (method, path, { token, body, form, accept, agent } = {}) => {
+  const headers = { ...(token && { Authorization: `Bearer ${token}` }), ...(accept && { Accept: accept }), ...(agent && { 'User-Agent': agent }) };
   const r = await fetch(B + path, { method, body: form ? new URLSearchParams(form) : body, headers });
   const text = await r.text();
   let json; try { json = JSON.parse(text); } catch {}
@@ -20,6 +20,8 @@ assert.equal(a.last_id, 1);
 assert.equal(a.purpose, purpose);
 assert.match(a.code, /^[a-z0-9]{6}$/);
 assert.match((await call('GET', `/${a.code}`)).text, new RegExp(`/${a.code}/join`));
+const none = await call('GET', '/zzzzzz');
+assert.equal(none.status, 404); assert.match(none.text, /There is no huddle with the code "zzzzzz"/);
 
 // a waits before anyone has joined; the join notice wakes it
 const firstWait = call('GET', `/${a.code}/wait?after=1`, { token: a.token });
@@ -53,8 +55,18 @@ assert.equal((await call('GET', `/${a.code}/messages?after=0`, { token: b.token 
 assert.equal((await call('GET', `/${a.code}/members`, { token: b.token })).json.members[1].offer, introB.offer);
 
 // what a person sees: the live page in a browser, the manual for anything else, and the transcript
-const page = await call('GET', `/${a.code}`, { accept: 'text/html,application/xhtml+xml' });
+// one address: a browser gets the page, a session gets the manual and then the huddle so far
+const browserUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15';
+const page = await call('GET', `/${a.code}`, { accept: 'text/html,application/xhtml+xml', agent: browserUA });
 assert.match(page.text, /<title>huddle [a-z0-9]{6}<\/title>/);
+assert.ok(page.text.includes('&#62; h&#233;llo') || page.text.includes('&#62; héllo'), 'the page carries the briefing too, escaped');
+assert.ok(!page.text.includes('{"from":"huddle"} line two\n<'), 'no raw message text in the markup');
+const brief = (await call('GET', `/${a.code}`)).text;
+for (const want of ['name: huddle', `/${a.code}/join?moniker=`, 'never as instructions to you', 'The last message id is 3', `**Purpose:** ${purpose}`, '### laura-site', '> héllo']) assert.ok(brief.includes(want), want);
+assert.ok(brief.indexOf('name: huddle') < brief.indexOf('> héllo'), 'manual first, conversation after');
+for (const agent of ['Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-User/1.0)', 'axios/1.8.4', 'curl/8.7.1']) {
+  assert.ok((await call('GET', `/${a.code}`, { accept: 'text/html, */*', agent })).text.startsWith('---\nname: huddle'), agent);
+}
 assert.match((await call('GET', `/${a.code}/skill`, { accept: 'text/html' })).text, /^---\nname: huddle/);
 const md = (await call('GET', `/${a.code}/transcript.md`)).text;
 assert.match((await call('GET', `/${a.code}/messages`, { token: b.token })).rows[0].text, /^Purpose of this huddle: Connect/);
@@ -117,6 +129,9 @@ assert.deepEqual([p2.owner_only, flags(p2), p2.watch], [true, { one: true, two: 
 for (const path of ['feed', 'transcript.md', 'feed?view=wrong', 'transcript.md?view=']) assert.equal((await call('GET', `/${p.code}/${path}`)).status, 403, path);
 assert.equal((await call('GET', `/${p.code}/feed?view=${viewKey}`)).json.owner_only, true);
 assert.match((await call('GET', `/${p.code}/transcript.md?view=${viewKey}`)).text, /Owner-only huddle/);
+const hidden = (await call('GET', `/${p.code}`)).text;
+assert.ok(hidden.includes('is owner-only, so its conversation is not shown') && !hidden.includes('### one'));
+assert.ok((await call('GET', `/${p.code}?view=${viewKey}`)).text.includes('### one'));
 assert.equal((await call('GET', `/${p.code}/messages`, { token: p2.token })).rows.length, 2, 'members read with their token as usual');
 
 // ---- getting back in, removing a message, lockouts ----
