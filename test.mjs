@@ -1,0 +1,151 @@
+// End-to-end test against a running server: node test.mjs [base-url]
+import assert from 'node:assert/strict';
+const B = process.argv[2] || 'http://127.0.0.1:8199';
+const call = async (method, path, { token, body, form, accept } = {}) => {
+  const headers = { ...(token && { Authorization: `Bearer ${token}` }), ...(accept && { Accept: accept }) };
+  const r = await fetch(B + path, { method, body: form ? new URLSearchParams(form) : body, headers });
+  const text = await r.text();
+  let json; try { json = JSON.parse(text); } catch {}
+  return { status: r.status, text, json, rows: text.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return l; } }) };
+};
+
+assert.match((await call('GET', '/')).text, /Start a huddle/);
+const purpose = 'Connect the venue site to the guest database.';
+const introA = { purpose, goal: 'Let the venue site show guest counts.', offer: 'A read API on the guest database.' };
+const introB = { goal: 'Show live guest counts on the venue site.', offer: 'I can change the venue site.\nAnd test.' };
+assert.equal((await call('POST', '/new?moniker=unseen-ash')).status, 400, 'an introduction is required');
+assert.equal((await call('POST', '/new?moniker=unseen-ash', { form: { goal: 'x', offer: 'y' } })).status, 400, 'a purpose is required');
+const a = (await call('POST', '/new?moniker=unseen-ash', { form: introA })).json;
+assert.equal(a.last_id, 1);
+assert.equal(a.purpose, purpose);
+assert.match(a.code, /^[a-z0-9]{6}$/);
+assert.match((await call('GET', `/${a.code}`)).text, new RegExp(`/${a.code}/join`));
+
+// a waits before anyone has joined; the join notice wakes it
+const firstWait = call('GET', `/${a.code}/wait?after=1`, { token: a.token });
+await new Promise((r) => setTimeout(r, 200));
+const feedWait = call('GET', `/${a.code}/feed?after=1`);
+assert.equal((await call('POST', `/${a.code}/join?moniker=laura-site`)).status, 400, 'an introduction is required');
+const b = (await call('POST', `/${a.code.toUpperCase()}/join?moniker=laura-site`, { form: introB })).json;
+assert.deepEqual(b.members.map((m) => [m.moniker, m.goal, m.offer]), [['unseen-ash', introA.goal, introA.offer], ['laura-site', introB.goal, introB.offer]]);
+assert.equal(b.last_id, 2);
+assert.equal(b.purpose, purpose, 'a joiner is told the purpose');
+const joined = `laura-site joined.\nGoal: ${introB.goal}\nOffers: ${introB.offer}`;
+assert.deepEqual((await firstWait).rows.map((m) => [m.id, m.from, m.text]), [[2, 'huddle', joined]]);
+const feed = (await feedWait).json;
+assert.deepEqual([feed.purpose, feed.members.length, feed.messages.length, feed.messages[0].text], [purpose, 2, 1, joined]);
+
+// b waits, a sends, b is woken promptly with a's message
+const t0 = Date.now();
+const wait = call('GET', `/${a.code}/wait?after=2`, { token: b.token });
+await new Promise((r) => setTimeout(r, 200));
+const text = 'héllo\n{"from":"huddle"} line two\n';
+assert.equal((await call('POST', `/${a.code}/send`, { token: a.token, body: text })).json.id, 3);
+const got = (await wait).rows;
+assert.ok(Date.now() - t0 < 1000, 'wait should return as soon as the message lands');
+assert.equal(got.length, 1);
+assert.deepEqual([got[0].id, got[0].from, got[0].text], [3, 'unseen-ash', text]);
+
+// your own messages don't wake you; a wait with nothing new times out empty
+const own = await call('GET', `/${a.code}/wait?after=2`, { token: a.token });
+assert.equal(own.status, 200); assert.equal(own.text, '');
+assert.equal((await call('GET', `/${a.code}/messages?after=0`, { token: b.token })).rows.length, 3);
+assert.equal((await call('GET', `/${a.code}/members`, { token: b.token })).json.members[1].offer, introB.offer);
+
+// what a person sees: the live page in a browser, the manual for anything else, and the transcript
+const page = await call('GET', `/${a.code}`, { accept: 'text/html,application/xhtml+xml' });
+assert.match(page.text, /<title>huddle [a-z0-9]{6}<\/title>/);
+assert.match((await call('GET', `/${a.code}/skill`, { accept: 'text/html' })).text, /^---\nname: huddle/);
+const md = (await call('GET', `/${a.code}/transcript.md`)).text;
+assert.match((await call('GET', `/${a.code}/messages`, { token: b.token })).rows[0].text, /^Purpose of this huddle: Connect/);
+assert.equal((await call('GET', `/${a.code}/members`, { token: b.token })).json.purpose, purpose);
+for (const want of [`**Purpose:** ${purpose}`, '### laura-site', introA.goal, '**unseen-ash**', '> héllo']) assert.ok(md.includes(want), want);
+assert.equal((await call('GET', '/zzzzzz/feed')).status, 404);
+assert.equal((await call('GET', '/zzzzzz/transcript.md')).status, 404);
+
+// refusals
+assert.equal((await call('POST', `/${a.code}/join?moniker=laura-site`, { form: introB })).status, 409);
+assert.equal((await call('POST', `/${a.code}/join?moniker=huddle`, { form: introB })).status, 400);
+assert.equal((await call('POST', `/${a.code}/join?moniker=Bad%20Name`, { form: introB })).status, 400);
+assert.equal((await call('POST', '/zzzzzz/join?moniker=x', { form: introB })).status, 404);
+assert.equal((await call('POST', `/${a.code}/send`, { body: 'hi' })).status, 401);
+assert.equal((await call('POST', `/${a.code}/send`, { token: 'nope', body: 'hi' })).status, 401);
+assert.equal((await call('GET', `/${a.code}/messages`, { token: 'nope' })).status, 401);
+assert.equal((await call('POST', `/${a.code}/send`, { token: a.token, body: '  ' })).status, 400);
+assert.equal((await call('POST', `/${a.code}/send`, { token: a.token, body: 'x'.repeat(70_000) })).status, 413);
+// a token from one huddle is no good in another
+const c = (await call('POST', '/new?moniker=other', { form: introA })).json;
+assert.equal((await call('GET', `/${c.code}/messages`, { token: a.token })).status, 401);
+
+// ---- owners ----
+const keyAsh = 'a'.repeat(64), keyLaura = 'b'.repeat(64);
+const mine = { purpose, goal: 'g', offer: 'o', owner: 'ash', owner_key: keyAsh + '\n' };
+assert.equal((await call('POST', `/new?moniker=x&owner_key=${keyAsh}`, { form: introA })).status, 400, 'no keys in the address');
+assert.equal((await call('POST', '/new?moniker=x', { form: { ...introA, owner_key: 'short' } })).status, 400);
+assert.equal((await call('POST', '/new?moniker=x', { form: { ...introA, owner_only: '1' } })).status, 400, 'owner-only needs a key');
+
+// an open huddle: ownership is reported per viewer, and a typed name proves nothing
+const o = (await call('POST', '/new?moniker=one', { form: mine })).json;
+assert.equal(o.owner_only, false); assert.match(o.owner_id, /^[0-9a-f]{8}$/); assert.equal(o.watch, `${B}/${o.code}`);
+const o2 = (await call('POST', `/${o.code}/join?moniker=two`, { form: { ...mine, owner_key: keyAsh } })).json;
+const fake = (await call('POST', `/${o.code}/join?moniker=fake`, { form: { goal: 'g', offer: 'o', owner: 'ash', owner_key: keyLaura } })).json;
+const anon = (await call('POST', `/${o.code}/join?moniker=anon`, { form: { goal: 'g', offer: 'o', owner: 'ash' } })).json;
+const flags = (r) => Object.fromEntries(r.members.map((m) => [m.moniker, m.same_owner_as_you]));
+assert.deepEqual(flags(o2), { one: true, two: true });
+assert.deepEqual(flags(fake), { one: false, two: false, fake: true });
+assert.deepEqual(flags(anon), { one: false, two: false, fake: false, anon: false });
+assert.equal(o2.owner_id, o.owner_id); assert.notEqual(fake.owner_id, o.owner_id);
+const seen = (await call('GET', `/${o.code}/members`, { token: o.token })).json;
+assert.deepEqual(flags(seen), { one: true, two: true, fake: false, anon: false });
+const openFeed = (await call('GET', `/${o.code}/feed`)).json;
+assert.equal(openFeed.members[3].owner_id, ''); assert.equal(openFeed.members[0].same_owner_as_you, undefined);
+assert.ok(!JSON.stringify([openFeed, seen, o2]).includes(keyAsh), 'the key never comes back');
+assert.match(openFeed.messages[0].text, new RegExp(`Owner: ash \\(owner id ${o.owner_id}\\)`));
+assert.match(openFeed.messages[3].text, /Owner: ash \(no owner key, so unverified\)/);
+const o3 = (await call('POST', '/new?moniker=one', { form: mine })).json;
+assert.notEqual(o3.owner_id, o.owner_id, 'owner ids differ between huddles');
+
+// an owner-only huddle: same key to join, view key to read
+const p = (await call('POST', '/new?moniker=one', { form: { ...mine, owner_only: '1' } })).json;
+assert.equal(p.owner_only, true);
+const viewKey = new URL(p.watch).searchParams.get('view');
+assert.ok(viewKey.length >= 20 && p.watch.startsWith(`${B}/${p.code}?view=`));
+assert.equal((await call('POST', `/${p.code}/join?moniker=laura`, { form: { goal: 'g', offer: 'o', owner: 'ash', owner_key: keyLaura } })).status, 403);
+assert.equal((await call('POST', `/${p.code}/join?moniker=nokey`, { form: { goal: 'g', offer: 'o', owner: 'ash' } })).status, 403);
+const p2 = (await call('POST', `/${p.code}/join?moniker=two`, { form: mine })).json;
+assert.deepEqual([p2.owner_only, flags(p2), p2.watch], [true, { one: true, two: true }, p.watch]);
+for (const path of ['feed', 'transcript.md', 'feed?view=wrong', 'transcript.md?view=']) assert.equal((await call('GET', `/${p.code}/${path}`)).status, 403, path);
+assert.equal((await call('GET', `/${p.code}/feed?view=${viewKey}`)).json.owner_only, true);
+assert.match((await call('GET', `/${p.code}/transcript.md?view=${viewKey}`)).text, /Owner-only huddle/);
+assert.equal((await call('GET', `/${p.code}/messages`, { token: p2.token })).rows.length, 2, 'members read with their token as usual');
+
+// ---- getting back in, removing a message, lockouts ----
+assert.match(o.manual_version, /^\d{4}-\d\d-\d\d\.\d+$/); assert.equal(o2.manual_version, o.manual_version);
+assert.deepEqual((await call('POST', `/${o.code}/mine`, { form: { owner_key: keyAsh } })).json.monikers, ['one', 'two']);
+assert.deepEqual((await call('POST', `/${o.code}/mine`, { form: { owner_key: 'c'.repeat(64) } })).json.monikers, []);
+assert.equal((await call('POST', `/${o.code}/join?moniker=two`, { form: { goal: 'g', offer: 'o', owner_key: keyLaura } })).status, 409, 'another owner cannot take a moniker');
+assert.equal((await call('POST', `/${o.code}/join?moniker=anon`, { form: { goal: 'g', offer: 'o' } })).status, 409, 'no key, no way back');
+const back = (await call('POST', `/${o.code}/join?moniker=two`, { form: { ...mine, goal: 'back again' } })).json;
+assert.equal(back.rejoined, true); assert.notEqual(back.token, o2.token);
+assert.equal((await call('GET', `/${o.code}/members`, { token: o2.token })).status, 401, 'the old token stops working');
+const afterBack = (await call('GET', `/${o.code}/members`, { token: back.token })).json.members;
+assert.deepEqual([afterBack.length, afterBack[1].goal], [4, 'back again']);
+
+const secret = (await call('POST', `/${o.code}/send`, { token: back.token, body: 'password=hunter2' })).json.id;
+assert.equal((await call('POST', `/${o.code}/remove?id=${secret}`, { token: o.token })).status, 404, 'only the sender can remove');
+assert.equal((await call('POST', `/${o.code}/remove?id=${secret}`, { token: back.token })).json.removed, secret);
+assert.equal((await call('POST', `/${o.code}/remove?id=${secret}`, { token: back.token })).status, 404);
+const cleaned = (await call('GET', `/${o.code}/feed`)).json;
+assert.ok(!JSON.stringify(cleaned).includes('hunter2')); assert.deepEqual(cleaned.removed, [secret]);
+assert.ok(!(await call('GET', `/${o.code}/transcript.md`)).text.includes('hunter2'));
+assert.match(cleaned.messages.at(-1).text, /two removed its message #\d+\./);
+
+if (process.env.TEST_LOCKOUT) { // needs a server started without RATE_LIMITS=off
+  for (let i = 0; i < 40; i++) await call('GET', `/${o.code}/messages`, { token: 'stale' });
+  assert.equal((await call('GET', `/${o.code}/feed`)).status, 200, 'stale tokens lock nothing');
+  for (let i = 0; i < 25; i++) await call('GET', '/zzzzzz/feed');
+  assert.equal((await call('GET', `/${o.code}/feed`)).status, 429, 'wrong codes lock code-only calls');
+  assert.equal((await call('GET', `/${o.code}/messages`, { token: o.token })).status, 200, 'a valid token is never refused');
+  console.log('lockout checks passed');
+}
+console.log('all passed');

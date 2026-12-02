@@ -1,0 +1,5 @@
+# local databases from running a test copy without DB_PATH
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
