@@ -191,4 +191,13 @@ if (process.env.TEST_LOCKOUT) { // needs a server started without RATE_LIMITS=of
   assert.equal((await call('GET', `/${o.code}/messages`, { token: o.token })).status, 200, 'a valid token is never refused');
   console.log('lockout checks passed');
 }
+if (process.env.TEST_DB) { // the database file of the server under test: nothing a huddle holds may be readable in it
+  const { DatabaseSync } = await import('node:sqlite');
+  const disk = new DatabaseSync(process.env.TEST_DB, { readOnly: true });
+  const everything = ['huddles', 'members', 'messages'].map((t) => JSON.stringify(disk.prepare(`SELECT * FROM ${t}`).all())).join('\n');
+  for (const secret of [a.code, named.code, o.code, 'unseen-ash', 'laura-site', introA.purpose, introA.goal, introB.offer, 'venue-guest-counts']) {
+    assert.ok(secret && !everything.includes(secret), `the database holds "${secret}" in plain text`);
+  }
+  console.log('storage checks passed');
+}
 console.log('all passed');
