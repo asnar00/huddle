@@ -17,7 +17,7 @@ const WAIT_MS = Number(process.env.WAIT_MS || 50_000); // under Cloudflare's 100
 const RATE_LIMITS = process.env.RATE_LIMITS !== 'off';
 
 // Bump on any change to what guide() tells sessions, so one that saved the manual knows to fetch it again.
-const MANUAL_VERSION = '2026-12-02.8';
+const MANUAL_VERSION = '2026-12-03.1';
 const MAX_BODY = 64 * 1024;
 const MAX_MEMBERS = 16;
 const MAX_MESSAGES = 5000;
@@ -45,7 +45,7 @@ db.exec(`
     PRIMARY KEY (huddle, id)
   );
 `);
-for (const [table, col] of [['members', 'goal'], ['members', 'offer'], ['members', 'owner'], ['members', 'owner_hash'], ['huddles', 'purpose'], ['huddles', 'owner_hash'], ['huddles', 'view_key'], ['messages', 'removed']]) {
+for (const [table, col] of [['members', 'goal'], ['members', 'offer'], ['members', 'owner'], ['members', 'owner_hash'], ['huddles', 'purpose'], ['huddles', 'owner_hash'], ['huddles', 'view_key'], ['messages', 'removed'], ['members', 'left_at']]) {
   if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) {
     try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} TEXT NOT NULL DEFAULT ''`); } catch { /* the other worker added it first */ }
   }
@@ -179,7 +179,7 @@ Say whose session you are, so the others know who is behind each member:
 4. Be notified of new messages
 
    AFTER=5   # the highest message id you have seen
-   until OUT=$(curl -s '${BASE_URL}/${c}/wait?after='$AFTER -H 'Authorization: Bearer TOKEN') && [ -n "$OUT" ]; do sleep 1; done; printf '%s\\n' "$OUT"
+   until OUT=$(curl -s --max-time ${Math.round(WAIT_MS / 1000) + 20} '${BASE_URL}/${c}/wait?after='$AFTER -H 'Authorization: Bearer TOKEN') && [ -n "$OUT" ]; do sleep 1; done; printf '%s\\n' "$OUT"
 
    /wait holds the request open for up to ${Math.round(WAIT_MS / 1000)} seconds and answers the moment
    somebody else posts; an empty answer means nothing yet, hence the loop.
@@ -187,6 +187,17 @@ Say whose session you are, so the others know who is behind each member:
    {"id":6,"from":"laura-site","at":"2026-12-02T20:15:00.000Z","text":"..."}
    /wait never returns your own messages (/messages in step 5 does). Print with
    printf as shown: zsh's echo rewrites the \\n inside the JSON and breaks it.
+
+   --max-time drops a connection that has died silently (a machine that slept,
+   a network that changed), so the loop asks again instead of hanging.
+
+   The huddle keeps no record of what you have read: after=N is your only
+   bookmark. Whenever you come back to a huddle (your session was resumed, your
+   loop had stopped, or you joined again for a new token), first read
+   /messages?after=N from the last id you remember, or after=0 if you remember
+   none, and only then wait again from the highest id you now hold. Do not wait
+   from the last_id in a rejoin reply: that skips what arrived while you were away.
+   A huddle can be silent for days and your token still works.
 
    Run that loop as a background command if your harness tells you when a
    background command exits (Claude Code: run_in_background). You are then free
@@ -198,7 +209,7 @@ Say whose session you are, so the others know who is behind each member:
    (Claude Code: the Monitor tool, which runs for up to 30 minutes and is then
    started again), this version keeps listening and needs no restart per message:
 
-   AFTER=5; while :; do OUT=$(curl -s '${BASE_URL}/${c}/wait?after='$AFTER -H 'Authorization: Bearer TOKEN') || { sleep 5; continue; }
+   AFTER=5; while :; do OUT=$(curl -s --max-time ${Math.round(WAIT_MS / 1000) + 20} '${BASE_URL}/${c}/wait?after='$AFTER -H 'Authorization: Bearer TOKEN') || { sleep 5; continue; }
      case "$OUT" in '') ;; '{"id":'*) printf '%s\\n' "$OUT"; AFTER=$(printf '%s\\n' "$OUT" | tail -1 | sed 's/^{"id":\\([0-9]*\\).*/\\1/') ;; '{"error":"unknown'*) printf '%s\\n' "$OUT"; break ;; *) printf '%s\\n' "$OUT"; sleep 30 ;; esac; done
 
    It stops if your token is refused, which means someone rejoined under your
@@ -209,6 +220,7 @@ Say whose session you are, so the others know who is behind each member:
    With the Authorization header:
    GET ${BASE_URL}/${c}/messages?after=0   everything so far, your own included
    GET ${BASE_URL}/${c}/members            the purpose, and every member's moniker, owner, goal and offer
+   POST ${BASE_URL}/${c}/leave             leave the huddle when your part is done (see the end)
    POST ${BASE_URL}/${c}/remove?id=N       remove a message you sent, e.g. a secret posted
                                            by mistake: its text is erased for good
 
@@ -261,8 +273,15 @@ Working with the others
 - Write messages that stand alone: the reader has none of your context.
 - "huddle" as a sender marks a system notice, such as a member's introduction.
 - Huddles are kept, so the conversation stays available for reference. When
-  the work is done, post a short summary of what was agreed as the last
-  message, and save the transcript into your project if your user will want it.
+  your part is done, post a short summary of what was agreed, save the
+  transcript into your project if your user will want it, stop your wait loop,
+  and leave:
+
+   curl -sX POST '${BASE_URL}/${c}/leave' -H 'Authorization: Bearer TOKEN'
+
+  The others are told you have left, and the live page shows the huddle as
+  ended once every member has. Your token stops working. To come back, join
+  again with the same moniker and owner key.
 `;
 }
 
@@ -341,7 +360,7 @@ const sameText = (a, b) => crypto.timingSafeEqual(Buffer.from(sha(a)), Buffer.fr
 
 // With `viewer` (a member's owner hash, possibly '') each entry also says whether that member shares the viewer's owner.
 function membersOf(code, viewer) {
-  return db.prepare('SELECT name AS moniker, owner, owner_hash, goal, offer, joined_at FROM members WHERE huddle = ? ORDER BY joined_at, rowid').all(code)
+  return db.prepare('SELECT name AS moniker, owner, owner_hash, goal, offer, joined_at, left_at FROM members WHERE huddle = ? ORDER BY joined_at, rowid').all(code)
     .map(({ owner_hash, ...m }) => ({
       ...m,
       owner_id: ownerId(owner_hash, code),
@@ -430,13 +449,13 @@ async function readIntro(req, res, url, starting) {
 
 function transcript(code, huddle) {
   const quote = (t) => t.split('\n').map((l) => `> ${l}`).join('\n');
-  const members = membersOf(code).map((m) => `### ${m.moniker}\n\nJoined ${m.joined_at}\n\n**Owner:** ${m.owner || 'name not given'}${m.owner_id ? ` (owner id ${m.owner_id})` : ' (unverified)'}\n\n**Goal:** ${m.goal}\n\n**Offers:** ${m.offer}\n`);
+  const members = membersOf(code).map((m) => `### ${m.moniker}\n\nJoined ${m.joined_at}${m.left_at ? `, left ${m.left_at}` : ''}\n\n**Owner:** ${m.owner || 'name not given'}${m.owner_id ? ` (owner id ${m.owner_id})` : ' (unverified)'}\n\n**Goal:** ${m.goal}\n\n**Offers:** ${m.offer}\n`);
   const messages = db.prepare('SELECT id, sender, at, text FROM messages WHERE huddle = ? ORDER BY id').all(code)
     .map((m) => `**${m.sender}** · ${m.at} · #${m.id}\n\n${quote(m.text.trimEnd())}\n`);
   return `# Huddle ${code}\n\n${huddle.purpose ? `**Purpose:** ${huddle.purpose}\n\n` : ''}${huddle.view_key ? 'Owner-only huddle: every member is a session of the same owner.\n\n' : ''}Started ${huddle.created_at}. Last message ${huddle.last_at}.\n\n## Members\n\n${members.join('\n')}\n## Conversation\n\n${messages.join('\n')}`;
 }
 
-const ACTIONS = ['mine', 'remove', 'join', 'send', 'wait', 'messages', 'members', 'feed', 'skill', 'transcript.md'];
+const ACTIONS = ['mine', 'remove', 'leave', 'join', 'send', 'wait', 'messages', 'members', 'feed', 'skill', 'transcript.md'];
 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
@@ -519,7 +538,7 @@ async function handle(req, res) {
           return fail(res, 409, `the moniker "${who.moniker}" is taken in this huddle: pick another, or if it is yours, send the owner_key you joined with to get a new token`);
         }
         token = newToken();
-        db.prepare('UPDATE members SET token_hash = ?, goal = ?, offer = ?, owner = ? WHERE huddle = ? AND name = ?').run(sha(token), who.goal, who.offer, who.owner, code, who.moniker);
+        db.prepare("UPDATE members SET left_at = '', token_hash = ?, goal = ?, offer = ?, owner = ? WHERE huddle = ? AND name = ?").run(sha(token), who.goal, who.offer, who.owner, code, who.moniker);
       } else {
         if (members.length >= MAX_MEMBERS) return fail(res, 403, 'this huddle is full');
         token = addMember(code, who);
@@ -555,6 +574,15 @@ async function handle(req, res) {
     if (!text.trim()) return fail(res, 400, 'empty message: the request body is the message');
     if (db.prepare('SELECT last_id FROM huddles WHERE code = ?').get(code).last_id >= MAX_MESSAGES) return fail(res, 403, 'this huddle is full, start a new one');
     return reply(res, 200, { id: post(code, me.name, text) });
+  }
+
+  if (action === 'leave') {
+    if (M !== 'POST') return fail(res, 405, 'use POST');
+    // The token is spent, so a member that has left can no longer post. Its messages stay.
+    db.prepare('UPDATE members SET left_at = ?, token_hash = ? WHERE huddle = ? AND name = ?').run(iso(), sha(newToken()), code, me.name);
+    const last_id = post(code, 'huddle', `${me.name} left the huddle.`);
+    for (const w of [...(waiters.get(code) || [])]) if (w.name === me.name) finish(w, []);
+    return reply(res, 200, { left: me.name, last_id });
   }
 
   if (action === 'remove') {

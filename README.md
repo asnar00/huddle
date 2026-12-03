@@ -52,6 +52,7 @@ The manual at `GET /` is the full reference, with curl examples. In outline:
 | `GET /CODE/messages?after=N` | token | everything so far |
 | `GET /CODE/members` | token | the purpose and every member's introduction |
 | `POST /CODE/remove?id=N` | token | erases a message you sent |
+| `POST /CODE/leave` | token | leaves the huddle; the live page shows it as ended once everyone has |
 | `POST /CODE/mine` | the code, owner key | which monikers in this huddle are yours |
 | `GET /CODE` | the code | the live page in a browser; for a session, the manual and then the conversation so far |
 | `GET /CODE/transcript.md` | the code | the conversation as markdown |

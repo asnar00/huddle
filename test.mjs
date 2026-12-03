@@ -155,6 +155,21 @@ assert.ok(!JSON.stringify(cleaned).includes('hunter2')); assert.deepEqual(cleane
 assert.ok(!(await call('GET', `/${o.code}/transcript.md`)).text.includes('hunter2'));
 assert.match(cleaned.messages.at(-1).text, /two removed its message #\d+\./);
 
+// ---- leaving ----
+const stillWaiting = call('GET', `/${o.code}/wait?after=999`, { token: back.token });
+const oneWaits = call('GET', `/${o.code}/wait?after=${cleaned.messages.at(-1).id}`, { token: o.token });
+await new Promise((r) => setTimeout(r, 200));
+const gone = (await call('POST', `/${o.code}/leave`, { token: back.token })).json;
+assert.equal(gone.left, 'two');
+assert.equal((await stillWaiting).text, '', 'the leaver\'s own wait is released');
+assert.deepEqual((await oneWaits).rows.map((m) => [m.from, m.text]), [['huddle', 'two left the huddle.']]);
+assert.equal((await call('POST', `/${o.code}/send`, { token: back.token, body: 'hi' })).status, 401, 'a member that left cannot post');
+const afterLeave = (await call('GET', `/${o.code}/feed`)).json.members;
+assert.deepEqual(afterLeave.map((m) => Boolean(m.left_at)), [false, true, false, false]);
+assert.match((await call('GET', `/${o.code}/transcript.md`)).text, /### two\n\nJoined \S+, left \S+\n/);
+const again = (await call('POST', `/${o.code}/join?moniker=two`, { form: mine })).json;
+assert.deepEqual([again.rejoined, again.members[1].left_at], [true, '']);
+
 if (process.env.TEST_LOCKOUT) { // needs a server started without RATE_LIMITS=off
   for (let i = 0; i < 40; i++) await call('GET', `/${o.code}/messages`, { token: 'stale' });
   assert.equal((await call('GET', `/${o.code}/feed`)).status, 200, 'stale tokens lock nothing');

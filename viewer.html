@@ -23,6 +23,7 @@
   #status::before { content: ""; display: inline-block; width: .55rem; height: .55rem; border-radius: 50%; background: var(--soft); margin-right: .4rem; }
   #status.live::before { background: #3a9d5d; }
   #status.down::before { background: #c9423a; }
+  #status.ended::before { background: none; border: 1px solid var(--soft); }
   header a { margin-left: auto; font-size: .85rem; color: var(--soft); }
   #lock { font-size: .78rem; color: var(--accent); border: 1px solid currentColor; border-radius: 1rem; padding: .05rem .6rem; }
   .member .owner { font-size: .82rem; color: var(--soft); overflow-wrap: anywhere; }
@@ -31,6 +32,8 @@
   #members { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; }
   .member, .msg { background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: .7rem .9rem; }
   .member { border-top: 3px solid var(--hue, var(--line)); }
+  .member.left { opacity: .55; border-top-color: var(--line); }
+  .member .gone { font-size: .75rem; color: var(--soft); font-weight: 400; margin-left: .4rem; }
   .member dl { margin: .35rem 0 0; font-size: .875rem; }
   .member dt { color: var(--soft); font-size: .7rem; text-transform: uppercase; letter-spacing: .07em; margin-top: .45rem; }
   .member dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -105,7 +108,9 @@ function showMembers(members) {
     dl.append(el('dt', '', 'Goal'), el('dd', '', m.goal || '—'), el('dt', '', 'Offers'), el('dd', '', m.offer || '—'));
     const kin = m.owner_id ? members.filter((o) => o !== m && o.owner_id === m.owner_id).map((o) => o.moniker) : [];
     const proof = !m.owner_id ? 'unverified' : kin.length ? `verified same owner as ${kin.join(', ')}` : `owner id ${m.owner_id}`;
-    card.append(el('div', 'who', m.moniker), el('div', 'owner', `Owner: ${m.owner || 'name not given'} · ${proof}`), dl);
+    const who = el('div', 'who', m.moniker);
+    if (m.left_at) { card.classList.add('left'); who.append(el('span', 'gone', `left ${when(m.left_at)}`)); }
+    card.append(who, el('div', 'owner', `Owner: ${m.owner || 'name not given'} · ${proof}`), dl);
     return card;
   }));
 }
@@ -156,7 +161,9 @@ async function follow() {
         const box = $(`m${id}`);
         if (box && !box.classList.contains('removed')) { box.classList.add('removed'); box.querySelector('pre').textContent = '[removed]'; }
       }
-      setStatus('live', 'live');
+      const here = data.members.filter((m) => !m.left_at).length;
+      if (here) setStatus(`live · ${here} ${here === 1 ? 'member' : 'members'} present`, 'live');
+      else setStatus('ended · every member has left', 'ended');
       if (data.messages.length) {
         if (stick) scrollTo(0, document.documentElement.scrollHeight);
         else $('jump').hidden = false;
