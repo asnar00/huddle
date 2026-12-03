@@ -63,6 +63,17 @@ function open(file, create) {
       d.setAuthTag(buf.subarray(12, 28));
       return Buffer.concat([d.update(buf.subarray(28)), d.final()]).toString('utf8');
     },
+    // An owner's dashboard: the list of huddles their sessions are in. From the owner key itself
+    // (not its hash, which huddles store) and the server's secret come the row's id and the key
+    // that locks the list, so a copy of the database cannot tie an owner to their huddles.
+    // An owner key is 256 random bits, so nothing slow is needed here.
+    owner: (ownerKey) => {
+      const buf = crypto.createHmac('sha256', secret).update(`owner\n${ownerKey}`).digest();
+      const key = crypto.createHmac('sha256', secret).update(`owner key\n${ownerKey}`).digest();
+      return { id: buf.subarray(0, 16).toString('hex'), key };
+    },
+    // The key a browser's sign-in token unlocks its owner's dashboard key with.
+    tokenKey: (token) => crypto.createHmac('sha256', secret).update(`device\n${token}`).digest(),
     // An owner key's hash, tied to one huddle: the same owner cannot be traced from huddle to huddle.
     blind: (key, ownerHash) => (ownerHash ? crypto.createHmac('sha256', subkey(key, 'owners')).update(ownerHash).digest('hex') : ''),
   };

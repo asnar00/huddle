@@ -183,6 +183,64 @@ assert.match((await call('GET', `/${o.code}/transcript.md`)).text, /### two\n\nJ
 const again = (await call('POST', `/${o.code}/join?moniker=two`, { form: mine })).json;
 assert.deepEqual([again.rejoined, again.members[1].left_at], [true, '']);
 
+// ---- dashboards ----
+const jar = {};
+const dash = async (method, path, { json, form, cookie } = {}) => {
+  const headers = { 'User-Agent': browserUA, Accept: 'text/html', ...(json && { 'Content-Type': 'application/json' }), ...(cookie && { Cookie: `huddle_device=${cookie}` }) };
+  const r = await fetch(B + path, { method, headers, body: json ? JSON.stringify(json) : form ? new URLSearchParams(form) : undefined });
+  const set = r.headers.get('set-cookie');
+  if (set) jar.last = /huddle_device=([^;]*)/.exec(set)[1];
+  const text = await r.text();
+  let body; try { body = JSON.parse(text); } catch {}
+  return { status: r.status, text, json: body, set };
+};
+assert.equal((await dash('GET', '/dashboard/feed')).status, 401);
+assert.match((await call('GET', '/dashboard')).text, /dashboard\/link/, 'a session is told how to get a link');
+assert.match((await call('GET', '/dashboard', { accept: 'text/html', agent: browserUA })).text, /Sign in this browser/);
+assert.equal((await dash('POST', `/dashboard/link?owner_key=${keyAsh}`, { form: { owner_key: keyAsh } })).status, 400, 'no keys in the address');
+assert.equal((await dash('POST', '/dashboard/link', { form: { owner_key: 'short' } })).status, 400);
+const link = (await dash('POST', '/dashboard/link', { form: { owner_key: keyAsh + '\n', owner: 'ash' } })).json;
+assert.match(link.url, new RegExp(`^${B}/dashboard#signin=[A-Za-z0-9_-]{60,}$`));
+const linkToken = link.url.split('#signin=')[1];
+assert.equal((await dash('GET', '/dashboard/feed', { cookie: linkToken })).status, 401, 'a link is not itself a signed-in browser');
+assert.equal((await dash('POST', '/dashboard/signin', { form: { token: linkToken } })).status, 415, 'sign-in takes JSON only');
+const signed = await dash('POST', '/dashboard/signin', { json: { token: linkToken } });
+assert.equal(signed.status, 200); assert.match(signed.set, /HttpOnly; SameSite=Strict/); assert.match(signed.set, /Max-Age=34560000/);
+const device = jar.last;
+assert.equal((await dash('POST', '/dashboard/signin', { json: { token: linkToken } })).status, 400, 'a link works once');
+const board = (await dash('GET', '/dashboard/feed', { cookie: device })).json;
+assert.equal(board.owner, 'ash');
+const byCode = Object.fromEntries(board.huddles.map((h) => [h.code, h]));
+assert.deepEqual(Object.keys(byCode).sort(), [o.code, o3.code, p.code].sort(), 'every huddle ash\'s sessions started or joined, and no others');
+assert.deepEqual(byCode[o.code].members.map((m) => [m.moniker, m.mine]), [['one', true], ['two', true], ['fake', false], ['anon', false]]);
+assert.equal(byCode[p.code].watch, `/${p.code}?view=${viewKey}`, 'owner-only huddles open from the dashboard');
+assert.equal(byCode[o.code].last.from, 'huddle');
+assert.ok(!JSON.stringify(board).includes(keyAsh));
+assert.match((await dash('GET', '/dashboard', { cookie: device })).set, /Max-Age=34560000/, 'every visit renews the cookie');
+// laura's key sees only laura's huddles
+const lauraLink = (await dash('POST', '/dashboard/link', { form: { owner_key: keyLaura } })).json.url.split('#signin=')[1];
+await dash('POST', '/dashboard/signin', { json: { token: lauraLink } });
+const lauraDevice = jar.last;
+assert.deepEqual((await dash('GET', '/dashboard/feed', { cookie: lauraDevice })).json.huddles.map((h) => h.code), [o.code]);
+// adding huddles from before: only ones a member joined with the key
+const added = (await dash('POST', '/dashboard/add', { form: { owner_key: keyLaura, codes: `${o.code} ${a.code}, zzzzzz ${p.code}` } })).json;
+assert.deepEqual(added, { added: [], already: [o.code], not_yours: [a.code, p.code], not_found: ['zzzzzz'] });
+// devices: listed and signed out by the owner key, or by the browser itself
+const devs = (await dash('POST', '/dashboard/devices', { form: { owner_key: keyAsh } })).json.devices;
+assert.equal(devs.length, 1); assert.equal(devs[0].browser, 'Safari on macOS'); assert.equal(devs[0].id, board.device);
+const ash2 = (await dash('POST', '/dashboard/link', { form: { owner_key: keyAsh } })).json.url.split('#signin=')[1];
+await dash('POST', '/dashboard/signin', { json: { token: ash2 } });
+const device2 = jar.last;
+const revoked = (await dash('POST', '/dashboard/revoke', { form: { owner_key: keyAsh, device: board.device } })).json;
+assert.deepEqual([revoked.signed_out, revoked.devices.length], [1, 1]);
+assert.equal((await dash('GET', '/dashboard/feed', { cookie: device })).status, 401, 'a revoked browser is signed out');
+assert.equal((await dash('POST', '/dashboard/revoke', { form: { owner_key: keyLaura, device: revoked.devices[0].id } })).json.signed_out, 0, 'only the owner can sign a browser out');
+assert.equal((await dash('GET', '/dashboard/feed', { cookie: device2 })).status, 200);
+assert.equal((await dash('POST', '/dashboard/signout', { cookie: device2, json: {} })).json.signed_out, true);
+assert.equal((await dash('GET', '/dashboard/feed', { cookie: device2 })).status, 401);
+assert.equal((await dash('POST', '/dashboard/revoke', { form: { owner_key: keyLaura, all: '1' } })).json.signed_out, 1);
+assert.equal((await dash('GET', '/dashboard/feed', { cookie: lauraDevice })).status, 401);
+
 if (process.env.TEST_LOCKOUT) { // needs a server started without RATE_LIMITS=off
   for (let i = 0; i < 40; i++) await call('GET', `/${o.code}/messages`, { token: 'stale' });
   assert.equal((await call('GET', `/${o.code}/feed`)).status, 200, 'stale tokens lock nothing');
@@ -194,8 +252,8 @@ if (process.env.TEST_LOCKOUT) { // needs a server started without RATE_LIMITS=of
 if (process.env.TEST_DB) { // the database file of the server under test: nothing a huddle holds may be readable in it
   const { DatabaseSync } = await import('node:sqlite');
   const disk = new DatabaseSync(process.env.TEST_DB, { readOnly: true });
-  const everything = ['huddles', 'members', 'messages'].map((t) => JSON.stringify(disk.prepare(`SELECT * FROM ${t}`).all())).join('\n');
-  for (const secret of [a.code, named.code, o.code, 'unseen-ash', 'laura-site', introA.purpose, introA.goal, introB.offer, 'venue-guest-counts']) {
+  const everything = ['huddles', 'members', 'messages', 'owners', 'devices'].map((t) => JSON.stringify(disk.prepare(`SELECT * FROM ${t}`).all())).join('\n');
+  for (const secret of [a.code, named.code, o.code, p.code, viewKey, keyAsh, 'Safari on macOS', 'unseen-ash', 'laura-site', introA.purpose, introA.goal, introB.offer, 'venue-guest-counts']) {
     assert.ok(secret && !everything.includes(secret), `the database holds "${secret}" in plain text`);
   }
   console.log('storage checks passed');
