@@ -199,6 +199,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 $('signout').onclick = async () => { await post('/dashboard/signout'); lastJson = ''; refresh(); };
 
 // A sign-in link carries its token after #, which browsers never send to a server or put in logs.
+// Opening a new link while this page is open changes only the part after #, which doesn't reload
+// the page, so reload it here to read the new token.
+addEventListener('hashchange', () => { if (location.hash.startsWith('#signin=')) location.reload(); });
 const signin = /^#signin=([A-Za-z0-9_-]+)$/.exec(location.hash);
 if (signin) {
   show('signin');
