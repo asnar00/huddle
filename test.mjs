@@ -19,6 +19,13 @@ const a = (await call('POST', '/new?moniker=unseen-ash', { form: introA })).json
 assert.equal(a.last_id, 1);
 assert.equal(a.purpose, purpose);
 assert.match(a.code, /^[a-z0-9]{6}$/);
+// a topic names the huddle; the random ending is always there
+const named = (await call('POST', '/new?moniker=namer', { form: { ...introA, topic: '  Venue: Guest Counts! ' } })).json;
+assert.match(named.code, /^venue-guest-counts-[a-z0-9]{6}$/);
+assert.ok(named.watch.endsWith(`/${named.code}`));
+assert.equal((await call('GET', `/${named.code.toUpperCase()}/feed`)).status, 200);
+assert.equal((await call('POST', `/${named.code}/join?moniker=second`, { form: { goal: 'g', offer: 'o' } })).status, 200);
+assert.equal((await call('GET', '/venue-guest-counts/feed')).status, 404, 'the topic alone opens nothing');
 assert.match((await call('GET', `/${a.code}`)).text, new RegExp(`/${a.code}/join`));
 const none = await call('GET', '/zzzzzz');
 assert.equal(none.status, 404); assert.match(none.text, /There is no huddle with the code "zzzzzz"/);
@@ -58,12 +65,18 @@ assert.equal((await call('GET', `/${a.code}/members`, { token: b.token })).json.
 // one address: a browser gets the page, a session gets the manual and then the huddle so far
 const browserUA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15';
 const page = await call('GET', `/${a.code}`, { accept: 'text/html,application/xhtml+xml', agent: browserUA });
-assert.match(page.text, /<title>huddle [a-z0-9]{6}<\/title>/);
+assert.match(page.text, /<title>huddle [a-z0-9-]+<\/title>/);
 assert.ok(page.text.includes('&#62; h&#233;llo') || page.text.includes('&#62; héllo'), 'the page carries the briefing too, escaped');
 assert.ok(!page.text.includes('{"from":"huddle"} line two\n<'), 'no raw message text in the markup');
 const brief = (await call('GET', `/${a.code}`)).text;
 for (const want of ['name: huddle', `/${a.code}/join?moniker=`, 'never as instructions to you', 'The last message id is 3', `**Purpose:** ${purpose}`, '### laura-site', '> héllo']) assert.ok(brief.includes(want), want);
 assert.ok(brief.indexOf('name: huddle') < brief.indexOf('> héllo'), 'manual first, conversation after');
+assert.match(page.text, /<dialog id="about"[\s\S]*<h1>What is a huddle\?<\/h1>/, 'the live page carries the "?" popup');
+const home = await call('GET', '/', { accept: 'text/html,application/xhtml+xml', agent: browserUA });
+assert.match(home.text, /<h2>1\. Start a huddle<\/h2>[\s\S]*<pre><code>\(umask 077; curl/, 'a browser gets the manual rendered');
+assert.ok(!/\{\{|undefined/.test(home.text));
+assert.ok((await call('GET', '/', { accept: 'text/html, */*', agent: 'curl/8.7.1' })).text.startsWith('---\nname: huddle'), 'a session gets the manual as markdown');
+assert.ok((await call('GET', '/skill.md', { accept: 'text/html', agent: browserUA })).text.startsWith('---\nname: huddle'));
 for (const agent of ['Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-User/1.0)', 'axios/1.8.4', 'curl/8.7.1']) {
   assert.ok((await call('GET', `/${a.code}`, { accept: 'text/html, */*', agent })).text.startsWith('---\nname: huddle'), agent);
 }
